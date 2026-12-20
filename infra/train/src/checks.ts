@@ -117,19 +117,61 @@ export const runRecordGroupChecks = Effect.fn("TrainChecks.runRecordGroupChecks"
 });
 
 const ERROR_LINE = /^error ([^\s:]+): (.*)$/gm;
+const RECORD_ID_IN_PATH = /(?:^|\/)((?:GRV|FND|LEAD|REV|COV|TASK)-\d+)(?:\/|\.md$)/;
+const REVERSE_FOLLOW_UP_DUP =
+  /^\[follow-up\.duplicate\].*\bduplicates\s+(?:LEAD-auto-)?((?:GRV|FND|LEAD|REV|COV|TASK)-\d+)(?:-\d+)?\b/;
+const REVERSE_PROMOTED_TWICE = /^\[follow-up\.promoted-twice\].*\balready promoted by\s+(LEAD-\d+)\b/;
+const REVERSE_CITATION_REQ = /^\[prior-work\.citation-required\].*\(([^)]+)\)/;
 
 /**
- * The added paths a failed step blames, each with its reason. `validate` prints `error <path>: [rule] message`; only
- * that path is at fault. The message can name other records (a citation error lists the earlier ones) and warnings
- * name records that are fine: matching the whole output refused 38 good PRs on 2026-12-15. Other steps have no such
+ * The added paths a failed step blames, each with its reason. `validate` prints `error <path>: [rule] message`; when
+ * `<path>` is in `added`, only that path is at fault (the message can name earlier innocent records, and matching the
+ * whole output refused 38 good PRs on 2026-12-15). When `<path>` is already on `main` (`!paths.has(path)`), an older
+ * unmerged PR in the batch with a lower record ID or earlier `created` date can cause a cross-record rule
+ * (`[follow-up.duplicate]`, `[follow-up.promoted-twice]`, `[prior-work.citation-required]`) to blame `<path>` on `main`
+ * while naming the batch's newly added record ID in the message; attribute those back to the batch's added path so the
+ * train drops the culprit in O(1) instead of blind-bisecting the older half for 10 rounds. Other steps have no such
  * format, so there a path counts when the output contains it.
  */
 export function failingRecordPaths(step: Pick<StepResult, "name" | "tail">, added: Iterable<string>): Map<string, string> {
   const out = new Map<string, string>();
   const paths = new Set(added);
   if (step.name === "validate") {
+    const addedPathById = new Map<string, string>();
+    for (const p of paths) {
+      const m = RECORD_ID_IN_PATH.exec(p);
+      if (m && (!addedPathById.has(m[1]!) || p.endsWith(".md"))) {
+        addedPathById.set(m[1]!, p);
+      }
+    }
     for (const [, path, message] of step.tail.matchAll(ERROR_LINE)) {
-      if (paths.has(path!) && !out.has(path!)) out.set(path!, message!.slice(0, 300));
+      if (paths.has(path!)) {
+        if (!out.has(path!)) out.set(path!, message!.slice(0, 300));
+        continue;
+      }
+      const reverseSingle = REVERSE_FOLLOW_UP_DUP.exec(message!) ?? REVERSE_PROMOTED_TWICE.exec(message!);
+      if (reverseSingle) {
+        const addedPath = addedPathById.get(reverseSingle[1]!);
+        if (addedPath && !out.has(addedPath)) {
+          out.set(addedPath, `${path}: ${message}`.slice(0, 300));
+        }
+        continue;
+      }
+      const reverseCite = REVERSE_CITATION_REQ.exec(message!);
+      if (reverseCite) {
+        const citedIds = reverseCite[1]!
+          .split(",")
+          .map((s) => s.trim())
+          .filter((id) => /^(?:GRV|FND|COV)-\d+$/.test(id));
+        if (citedIds.length > 0 && citedIds.every((id) => addedPathById.has(id))) {
+          for (const id of citedIds) {
+            const addedPath = addedPathById.get(id)!;
+            if (!out.has(addedPath)) {
+              out.set(addedPath, `${path}: ${message}`.slice(0, 300));
+            }
+          }
+        }
+      }
     }
   } else {
     for (const p of paths) if (step.tail.includes(p)) out.set(p, `named in the ${step.name} output`);

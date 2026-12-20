@@ -22,6 +22,33 @@ describe("failingRecordPaths", () => {
 
   it("names nothing when the error is on a record the batch did not add", () => {
     expect(failingRecordPaths({ name: "validate", tail: "error graveyard/GRV-000009.md: bad" }, added).size).toBe(0);
+    expect(
+      failingRecordPaths(
+        {
+          name: "validate",
+          tail: "error graveyard/GRV-082242.md: [prior-work.citation-required] target IMP-x already has prior swarm records (GRV-049999, GRV-000001); cite at least one",
+        },
+        added,
+      ).size,
+    ).toBe(0);
+  });
+
+  it("attributes reverse-order cross-record errors on an existing main path back to the batch's added record", () => {
+    const tail = [
+      "error graveyard/GRV-082242.md: [follow-up.duplicate] follow_ups[1] (LEAD-auto-GRV-082242-2) duplicates LEAD-auto-GRV-000001-1; link to it in your notes instead",
+      "error findings/FND-130000/finding.md: [prior-work.citation-required] target IMP-ext-fiat already has prior swarm records (GRV-000003, FND-000001); cite at least one",
+      "error leads/LEAD-000500.md: [follow-up.promoted-twice] from_follow_ups: LEAD-auto-GRV-010000-1 is already promoted by LEAD-000400",
+    ].join("\n");
+    const named = failingRecordPaths({ name: "validate", tail }, [...added, "leads/LEAD-000400.md", "findings/FND-000001/evidence/repro.txt"]);
+    expect(named.get("graveyard/GRV-000001.md")).toBe(
+      "graveyard/GRV-082242.md: [follow-up.duplicate] follow_ups[1] (LEAD-auto-GRV-082242-2) duplicates LEAD-auto-GRV-000001-1; link to it in your notes instead",
+    );
+    expect(named.get("graveyard/GRV-000003.md")).toContain("findings/FND-130000/finding.md: [prior-work.citation-required]");
+    expect(named.get("findings/FND-000001/finding.md")).toContain("findings/FND-130000/finding.md: [prior-work.citation-required]");
+    expect(named.get("leads/LEAD-000400.md")).toBe(
+      "leads/LEAD-000500.md: [follow-up.promoted-twice] from_follow_ups: LEAD-auto-GRV-010000-1 is already promoted by LEAD-000400",
+    );
+    expect(named.has("graveyard/GRV-000002.md")).toBe(false);
   });
 
   it("takes a full path from the output of a step without error lines", () => {

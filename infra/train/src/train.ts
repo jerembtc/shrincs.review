@@ -949,7 +949,7 @@ export const layer = Layer.effect(
           //   without closing or running a solo check.
           const addedRecordOwner = new Map<string, number>();
           for (const [p, ownerPr] of added) {
-            const m = /(?:^|\/)((?:GRV|FND|LEAD|REV|COV)-\d+)(?:\/|\.md$)/.exec(p);
+            const m = /(?:^|\/)((?:GRV|FND|LEAD|REV|COV|TASK)-\d+)(?:\/|\.md$)/.exec(p);
             if (m && !addedRecordOwner.has(m[1]!)) addedRecordOwner.set(m[1]!, ownerPr);
           }
           // A rule that compares records (a duplicate follow-up, a reused ID) names the later record, whichever PR
@@ -957,10 +957,23 @@ export const layer = Layer.effect(
           // on its own is dropped as `checks-failed`, which closes it. One that passes alone waits for the next cycle.
           for (const [n, why] of named) {
             if (entries.length > 1) {
-              const dupMatch = /\[follow-up\.duplicate\].*\bduplicates\s+(?:LEAD-auto-)?((?:GRV|FND|LEAD|REV)-\d+)/.exec(why);
+              const reverseMainMatch =
+                /^([^\s:]+):\s+\[(?:follow-up\.(?:duplicate|promoted-twice)|prior-work\.citation-required)\]/.exec(why);
+              if (reverseMainMatch && !added.has(reverseMainMatch[1]!)) {
+                report.dropped.push({ number: n, reason: "checks-failed", detail: why });
+                continue;
+              }
+              const dupMatch = /\[follow-up\.duplicate\].*\bduplicates\s+(?:LEAD-auto-)?((?:GRV|FND|LEAD|REV|COV|TASK)-\d+)/.exec(why);
               if (dupMatch) {
                 const dupOwner = addedRecordOwner.get(dupMatch[1]!);
                 if (dupOwner !== undefined && dupOwner !== n) continue;
+                report.dropped.push({ number: n, reason: "checks-failed", detail: why });
+                continue;
+              }
+              const promoMatch = /\[follow-up\.promoted-twice\].*\balready promoted by\s+(LEAD-\d+)\b/.exec(why);
+              if (promoMatch) {
+                const promoOwner = addedRecordOwner.get(promoMatch[1]!);
+                if (promoOwner !== undefined && promoOwner !== n) continue;
                 report.dropped.push({ number: n, reason: "checks-failed", detail: why });
                 continue;
               }

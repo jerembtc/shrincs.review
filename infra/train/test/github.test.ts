@@ -96,30 +96,80 @@ describe("GitHub client rate limits", () => {
     expect(stats.rateLimitWaits).toBe(8);
   }));
 
-  it.effect("turns a null or malformed GraphQL body into a typed GraphQL error instead of a TypeError", () => Effect.gen(function* () {
+  it.effect("retries transient empty or malformed HTTP 200 GraphQL responses and INTERNAL errors, then succeeds", () => Effect.gen(function* () {
     const answers = [
       new Response("null", { status: 200 }),
-      new Response(JSON.stringify({ data: null, errors: null }), { status: 200 }),
-      new Response(JSON.stringify({ errors: [null] }), { status: 200 }),
+      new Response("", { status: 200 }),
+      new Response(JSON.stringify({ data: null, errors: [{ type: "INTERNAL", message: "Something went wrong while executing your query." }] }), { status: 200 }),
+      new Response(JSON.stringify({ data: { rateLimit: { cost: 5, remaining: 95, resetAt: "x" }, ok: true } }), { status: 200 }),
     ];
+    const fetchImpl = (async () => answers.shift()!) as unknown as typeof fetch;
+    const ghLayer = TrainGitHub.layer({ fetchImpl, onRateLimit: () => Effect.void }).pipe(
+      Layer.provide(TrainTokenSource.envLayer(Redacted.make("t"))),
+    );
+    const { res, stats } = yield* Effect.gen(function* () {
+      const gh = yield* TrainGitHub.Service;
+      const fiber = yield* Effect.forkChild(gh.graphql<{ ok: boolean }>("q", {}));
+      yield* TestClock.adjust(Duration.seconds(2));
+      yield* TestClock.adjust(Duration.seconds(4));
+      yield* TestClock.adjust(Duration.seconds(6));
+      const res = yield* Fiber.join(fiber);
+      return { res, stats: yield* gh.stats() };
+    }).pipe(Effect.provide(ghLayer));
+    expect(res).toMatchObject({ ok: true });
+    expect(stats.spent).toBe(5);
+    expect(answers).toHaveLength(0);
+  }));
+
+  it.effect("turns a persistent null or malformed GraphQL body into a typed GraphQL error after 3 retries", () => Effect.gen(function* () {
+    const bodies = [
+      "null",
+      JSON.stringify({ data: null, errors: null }),
+      JSON.stringify({ errors: [null] }),
+      "{\"data\":",
+    ];
+    const answers = bodies.flatMap((b) => Array.from({ length: 4 }, () => new Response(b, { status: 200 })));
     const fetchImpl = (async () => answers.shift()!) as unknown as typeof fetch;
     const ghLayer = TrainGitHub.layer({ fetchImpl, onRateLimit: () => Effect.void }).pipe(
       Layer.provide(TrainTokenSource.envLayer(Redacted.make("t"))),
     );
     const errors = yield* Effect.gen(function* () {
       const gh = yield* TrainGitHub.Service;
-      return [
-        yield* Effect.flip(gh.graphql("q", {})),
-        yield* Effect.flip(gh.graphql("q", {})),
-        yield* Effect.flip(gh.graphql("q", {})),
-      ];
+      const out = [];
+      for (let k = 0; k < bodies.length; k++) {
+        const fiber = yield* Effect.forkChild(Effect.flip(gh.graphql("q", {})));
+        yield* TestClock.adjust(Duration.seconds(12));
+        out.push(yield* Fiber.join(fiber));
+      }
+      return out;
     }).pipe(Effect.provide(ghLayer));
     expect(errors).toMatchObject([
       { _tag: "TrainGitHub.GraphQLError", message: "empty GraphQL response" },
       { _tag: "TrainGitHub.GraphQLError", message: "empty GraphQL response" },
       { _tag: "TrainGitHub.GraphQLError", message: "empty GraphQL response" },
+      { _tag: "TrainGitHub.GraphQLError", message: "empty GraphQL response" },
     ]);
+    expect(answers).toHaveLength(0);
   }));
+
+  it("does not retry non-transient GraphQL query or permission errors", async () => {
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls++;
+      return new Response(JSON.stringify({ errors: [{ type: "FORBIDDEN", message: "Resource not accessible by integration" }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const ghLayer = TrainGitHub.layer({ fetchImpl, onRateLimit: () => Effect.void }).pipe(
+      Layer.provide(TrainTokenSource.envLayer(Redacted.make("t"))),
+    );
+    const err = await Effect.runPromise(
+      Effect.gen(function* () {
+        const gh = yield* TrainGitHub.Service;
+        return yield* Effect.flip(gh.graphql("q", {}));
+      }).pipe(Effect.provide(ghLayer)),
+    );
+    expect(err).toMatchObject({ _tag: "TrainGitHub.GraphQLError", message: "FORBIDDEN" });
+    expect(calls).toBe(1);
+  });
 
   it("does not retry non-rate-limit 403 permission errors", async () => {
     let calls = 0;
